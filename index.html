@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <title>مراجع تعديلات الذكاء الاصطناعي</title>
+  <!-- مكتبة Office.js الرسمية من مايكروسوفت -->
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, sans-serif; padding: 12px; background: #f7f9fc; color: #222; }
+    h3 { margin-top: 0; color: #0f4c81; }
+    input, textarea { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 10px; border: 1px solid #ccc; border-radius: 6px; font-family: inherit; }
+    button { padding: 7px 12px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; font-family: inherit; }
+    .btn-primary { background: #0f4c81; color: #fff; width: 100%; margin-bottom: 12px; }
+    .btn-accept { background: #2e7d32; color: #fff; }
+    .btn-reject { background: #c62828; color: #fff; }
+    .btn-locate { background: #e0e0e0; color: #333; }
+    .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px; margin-bottom: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+    .badge { display: inline-block; font-size: 11px; padding: 2px 6px; border-radius: 4px; margin-bottom: 6px; }
+    .badge-comment { background: #fff3cd; color: #856404; }
+    .badge-change { background: #d1ecf1; color: #0c5460; }
+    .context-text { font-size: 12px; color: #555; background: #f1f1f1; padding: 6px; border-radius: 4px; margin: 5px 0; }
+    .ai-text { font-weight: bold; margin: 6px 0; color: #111; }
+    .actions { display: flex; gap: 6px; margin-top: 8px; }
+    /* نافذة سبب الرفض */
+    #modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); padding: 20px; }
+    .modal-content { background: #fff; padding: 15px; border-radius: 8px; margin-top: 40px; }
+  </style>
+</head>
+<body>
+  <h3>مراجعة تعديلات AI</h3>
+  
+  <label style="font-size:12px;">اسم المدقق:</label>
+  <input type="text" id="reviewerName" placeholder="اكتب اسمك هنا..." />
+  
+  <button class="btn-primary" onclick="loadItems()">🔄 تحديث قائمة التعديلات والتعليقات</button>
+  
+  <div id="status" style="font-size:12px; color:#666; margin-bottom:10px;"></div>
+  <div id="list"></div>
+
+  <!-- نافذة طلب سبب الرفض -->
+  <div id="modal">
+    <div class="modal-content">
+      <h4 style="margin-top:0;">سبب رفض التعديل / حذف التعليق</h4>
+      <textarea id="rejectReason" rows="3" placeholder="اشرح باختصار ليه تعديل الذكاء الاصطناعي مش صح..."></textarea>
+      <div class="actions">
+        <button class="btn-reject" onclick="confirmReject()">تأكيد الرفض وإرسال</button>
+        <button class="btn-locate" onclick="closeModal()">إلغاء</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ضع رابط Google Apps Script هنا
+    const GOOGLE_SHEET_URL = "https://script.google.com/macros/s/AKfycbwmGoJLSY26h5wVfUP1Hm2Er_GL0RbiNRSoi1lwjZTKRDelR_T48JAy_GmjQU9SybpW/exec";
+
+    let currentItems = [];
+    let pendingRejectItem = null;
+
+    Office.onReady((info) => {
+      if (info.host === Office.HostType.Word) {
+        // استرجاع اسم المدقق المحفوظ
+        document.getElementById("reviewerName").value = localStorage.getItem("reviewerName") || "";
+        loadItems();
+      }
+    });
+
+    async function loadItems() {
+      const listDiv = document.getElementById("list");
+      const statusDiv = document.getElementById("status");
+      listDiv.innerHTML = "";
+      currentItems = [];
+      statusDiv.innerText = "جاري قراءة الملف...";
+
+      try {
+        await Word.run(async (context) => {
+          // 1. قراءة التعليقات (Comments)
+          const comments = context.document.body.getComments();
+          comments.load("items");
+          await context.sync();
+
+          const commentMeta = comments.items.map((c, idx) => {
+            c.load("content, authorName");
+            const para = c.getRange().paragraphs.getFirstOrNullObject();
+            para.load("text");
+            return { c, para, idx };
+          });
+
+          // 2. قراءة التعديلات (Track Changes) لو النسخة تدعم WordApi 1.6
+          let changeMeta = [];
+          const supportsTrackChanges = Office.context.requirements.isSetSupported("WordApi", "1.6");
+          if (supportsTrackChanges) {
+            const changes = context.document.body.getTrackedChanges();
+            changes.load("items");
+            await context.sync();
+
+            changeMeta = changes.items.map((ch, idx) => {
+              ch.load("text, author, type");
+              const para = ch.getRange().paragraphs.getFirstOrNullObject();
+              para.load("text");
+              return { ch, para, idx };
+            });
+          }
+
+          await context.sync();
+
+          // تجهيز قائمة التعليقات
+          commentMeta.forEach((item) => {
+            currentItems.push({
+              kind: "comment",
+              index: item.idx,
+              typeLabel: "تعليق (Comment)",
+              aiText: item.c.content,
+              originalContext: item.para.isNullObject ? "" : item.para.text
+            });
+          });
+
+          // تجهيز قائمة التعديلات
+          changeMeta.forEach((item) => {
+            currentItems.push({
+              kind: "change",
+              index: item.idx,
+              typeLabel: `تعديل (${item.ch.type})`,
+              aiText: item.ch.text,
+              originalContext: item.para.isNullObject ? "" : item.para.text
+            });
+          });
+        });
+
+        renderList();
+        statusDiv.innerText = `تم العثور على ${currentItems.length} عنصر للمراجعة.`;
+      } catch (error) {
+        statusDiv.innerText = "حدث خطأ: " + error.message;
+        console.error(error);
+      }
+    }
+
+    function renderList() {
+      const listDiv = document.getElementById("list");
+      if (currentItems.length === 0) {
+        listDiv.innerHTML = "<p style='text-align:center; color:#777;'>لا توجد تعديلات أو تعليقات حالياً 🎉</p>";
+        return;
+      }
+
+      currentItems.forEach((item, i) => {
+        const badgeClass = item.kind === "comment" ? "badge-comment" : "badge-change";
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `
+          <span class="badge ${badgeClass}">${item.typeLabel}</span>
+          <div class="ai-text">${escapeHtml(item.aiText)}</div>
+          <div class="context-text"><strong>السياق:</strong> ${escapeHtml(item.originalContext.substring(0, 150))}...</div>
+          <div class="actions">
+            <button class="btn-locate" onclick="locateItem(${i})">👁️ عرض</button>
+            ${item.kind === "change" ? `<button class="btn-accept" onclick="acceptItem(${i})">✅ قبول</button>` : ""}
+            <button class="btn-reject" onclick="openRejectModal(${i})">❌ رفض وحذف</button>
+          </div>
+        `;
+        listDiv.appendChild(card);
+      });
+    }
+
+    // الانتقال لمكان التعديل في الملف
+    async function locateItem(i) {
+      const item = currentItems[i];
+      await Word.run(async (context) => {
+        if (item.kind === "comment") {
+          const comments = context.document.body.getComments();
+          comments.load("items");
+          await context.sync();
+          comments.items[item.index].getRange().select();
+        } else {
+          const changes = context.document.body.getTrackedChanges();
+          changes.load("items");
+          await context.sync();
+          changes.items[item.index].getRange().select();
+        }
+        await context.sync();
+      });
+    }
+
+    // قبول التعديل
+    async function acceptItem(i) {
+      const item = currentItems[i];
+      await Word.run(async (context) => {
+        const changes = context.document.body.getTrackedChanges();
+        changes.load("items");
+        await context.sync();
+        changes.items[item.index].accept();
+        await context.sync();
+      });
+      loadItems();
+    }
+
+    // فتح نافذة سبب الرفض
+    function openRejectModal(i) {
+      pendingRejectItem = currentItems[i];
+      document.getElementById("rejectReason").value = "";
+      document.getElementById("modal").style.display = "block";
+    }
+
+    function closeModal() {
+      document.getElementById("modal").style.display = "none";
+      pendingRejectItem = null;
+    }
+
+    // تأكيد الرفض + الحذف من الوورد + الإرسال للشيت
+    async function confirmReject() {
+      const reason = document.getElementById("rejectReason").value.trim();
+      if (!reason) {
+        alert("من فضلك اكتب سبب الرفض أولاً.");
+        return;
+      }
+
+      const reviewer = document.getElementById("reviewerName").value.trim() || "مدقق";
+      localStorage.setItem("reviewerName", reviewer);
+
+      const item = pendingRejectItem;
+      closeModal();
+
+      try {
+        // 1. تنفيذ الرفض/الحذف في الوورد
+        await Word.run(async (context) => {
+          if (item.kind === "comment") {
+            const comments = context.document.body.getComments();
+            comments.load("items");
+            await context.sync();
+            comments.items[item.index].delete();
+          } else {
+            const changes = context.document.body.getTrackedChanges();
+            changes.load("items");
+            await context.sync();
+            changes.items[item.index].reject();
+          }
+          await context.sync();
+        });
+
+        // 2. إرسال البيانات إلى Google Sheets (نستخدم text/plain لتجنب مشاكل CORS)
+        await fetch(GOOGLE_SHEET_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({
+            reviewer: reviewer,
+            type: item.typeLabel,
+            originalContext: item.originalContext,
+            aiText: item.aiText,
+            reason: reason
+          })
+        });
+
+        // 3. تحديث القائمة
+        loadItems();
+      } catch (err) {
+        alert("حدث خطأ أثناء التنفيذ: " + err.message);
+      }
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement("div");
+      div.innerText = text || "";
+      return div.innerHTML;
+    }
+  </script>
+</body>
+</html>
